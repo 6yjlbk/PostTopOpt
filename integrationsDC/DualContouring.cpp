@@ -1,8 +1,4 @@
 #include "DualContouring.h"
-#include <Eigen/LU>
-#include <Eigen/Geometry>
-#include <functional>
-#include <utility>
 #include <Eigen/SVD>
 #include <algorithm>
 #include <cmath>
@@ -11,306 +7,217 @@
 #include <unordered_map>
 
 namespace postopdc {
-void ElementField::shape(const Vec3& q, std::array<float,8>& n,
-                         std::array<Vec3,8>& d) const {
-    const float r=q.x(),s=q.y(),t=q.z();
-    if (element->type==ElementType::Tetra4) {
-        n={1-r-s-t,r,s,t,0,0,0,0};
-        d[0]=Vec3(-1,-1,-1); d[1]=Vec3(1,0,0);
-        d[2]=Vec3(0,1,0); d[3]=Vec3(0,0,1);
-    } else if (element->type==ElementType::Wedge6) {
-        const float b[3]={1-r-s,r,s};
-        const Vec3 db[3]={Vec3(-1,-1,0),Vec3(1,0,0),Vec3(0,1,0)};
-        for (int a=0;a<3;++a) {
-            n[a]=b[a]*(1-t); n[a+3]=b[a]*t;
-            d[a]=db[a]*(1-t); d[a].z()=-b[a];
-            d[a+3]=db[a]*t; d[a+3].z()=b[a];
-        }
-    } else {
-        static constexpr int corner[8][3]={
-            {0,0,0},{1,0,0},{1,1,0},{0,1,0},
-            {0,0,1},{1,0,1},{1,1,1},{0,1,1}};
-        for (int a=0;a<8;++a) {
-            const float x=corner[a][0]?r:1-r, y=corner[a][1]?s:1-s,
-                        z=corner[a][2]?t:1-t;
-            n[a]=x*y*z;
-            d[a]=Vec3((corner[a][0]?1.f:-1.f)*y*z,
-                      (corner[a][1]?1.f:-1.f)*x*z,
-                      (corner[a][2]?1.f:-1.f)*x*y);
-        }
-    }
-}
-Vec3 ElementField::position(const Vec3& q) const {
-    std::array<float,8> n; std::array<Vec3,8> d; shape(q,n,d);
-    // Relative coordinates reduce cancellation at large world offsets.
-    const Vec3 origin=points[element->nodes[0]];
-    Vec3 p=origin;
-    for(int a=1;a<element->nodeCount();++a)
-        p+=n[a]*(points[element->nodes[a]]-origin);
-    return p;
-}
-float ElementField::value(const Vec3& q) const {
-    std::array<float,8> n; std::array<Vec3,8> d; shape(q,n,d);
-    float v=0;
-    for(int a=0;a<element->nodeCount();++a) v+=n[a]*nodalVF[element->nodes[a]];
+namespace {
+constexpr auto missing = (std::numeric_limits<std::size_t>::max)();
+
+double finiteValue(double v) {
+    if (!std::isfinite(v)) throw std::runtime_error("Non-finite field value");
     return v;
 }
-Eigen::Matrix3f ElementField::jacobian(const Vec3& q) const {
-    std::array<float,8> n; std::array<Vec3,8> d; shape(q,n,d);
-    Eigen::Matrix3f j=Eigen::Matrix3f::Zero();
-    const Vec3 origin=points[element->nodes[0]];
-    for(int a=1;a<element->nodeCount();++a)
-        j+=(points[element->nodes[a]]-origin)*d[a].transpose();
-    return j;
-}
-Vec3 ElementField::gradient(const Vec3& q) const {
-    std::array<float,8> n; std::array<Vec3,8> d; shape(q,n,d);
-    Vec3 g=Vec3::Zero();
-    for(int a=1;a<element->nodeCount();++a)
-        g+=d[a]*(nodalVF[element->nodes[a]]-nodalVF[element->nodes[0]]);
-    const Eigen::Matrix3f jt=jacobian(q).transpose();
-    const auto lu=jt.fullPivLu();
-    if(!lu.isInvertible()) throw std::runtime_error("Singular FE Jacobian");
-    return lu.solve(g);
-}
-Vec3 ElementField::project(const Vec3& q) const {
-    Vec3 p=q.cwiseMax(0.f);
-    if(element->type==ElementType::Hexa8) return p.cwiseMin(1.f);
-    const int dimensions=element->type==ElementType::Tetra4?3:2;
-    if(dimensions==2) p.z()=(std::min)(p.z(),1.f);
-    if(p.head(dimensions).sum()<=1) return p;
-    std::array<float,3> sorted{q.x(),q.y(),q.z()};
-    std::sort(sorted.begin(),sorted.begin()+dimensions,std::greater<float>());
-    float sum=0,theta=0;
-    for(int i=0;i<dimensions;++i) {
-        sum+=sorted[i];
-        const float candidate=(sum-1)/(i+1);
-        if(sorted[i]>candidate) theta=candidate;
+
+std::size_t gridSize(const std::array<int,3>& dimensions) {
+    std::size_t size = 1;
+    for (int n : dimensions) {
+        if (n <= 0 || size > missing / static_cast<std::size_t>(n))
+            throw std::invalid_argument("Invalid or overflowing grid dimensions");
+        size *= static_cast<std::size_t>(n);
     }
-    for(int i=0;i<dimensions;++i) p[i]=(std::max)(0.f,q[i]-theta);
-    return p;
+    return size;
 }
-namespace {
-using DVec=Eigen::Vector3d;
-using Key=std::array<std::size_t,4>;
-constexpr auto missing=(std::numeric_limits<std::size_t>::max)();
-struct Hash {
-    std::size_t operator()(const Key& k) const {
-        std::size_t h=0;
-        for(auto v:k) h^=v+0x9e3779b9+(h<<6)+(h>>2);
-        return h;
-    }
-};
-Key edgeKey(std::size_t a,std::size_t b) {
-    if(a>b) std::swap(a,b);
-    return {a,b,missing,missing};
+
+void validate(const SamplingGrid& grid, const FieldAccess& field,
+              const ExtractionOptions& options) {
+    if (!field.nodeValue || !field.getValueAt)
+        throw std::invalid_argument("Node and physical field getters are required");
+    for (int n : grid.nodes)
+        if (n < 2) throw std::invalid_argument("At least two nodes per axis required");
+    gridSize(grid.nodes);
+    const Vec3 end = grid.origin + grid.spacing.cwiseProduct(Vec3(
+        grid.nodes[0]-1, grid.nodes[1]-1, grid.nodes[2]-1));
+    if (!grid.origin.allFinite() || !grid.spacing.allFinite() ||
+        (grid.spacing.array() <= 0).any() || !end.allFinite() ||
+        (end.array() <= grid.origin.array()).any())
+        throw std::invalid_argument("Invalid physical grid geometry");
+    if (!std::isfinite(options.iso) || options.iso < 0 || options.iso > 1 ||
+        !std::isfinite(options.outsideValue) ||
+        (options.outsideValue >= 0 && options.outsideValue <= 1) ||
+        !std::isfinite(options.regularization) || options.regularization < 0 ||
+        options.bisectionIterations <= 0 || !options.gradientStep.allFinite() ||
+        (options.gradientStep.array() < 0).any())
+        throw std::invalid_argument("Invalid extraction options");
 }
-struct Topology {
-    std::vector<Vec3> corners;
-    std::vector<std::array<int,2>> edges;
-    std::vector<std::vector<int>> faces;
-};
-const Topology& topology(ElementType type) {
-    static const Topology tetra{
-        {{0,0,0},{1,0,0},{0,1,0},{0,0,1}},
-        {{0,1},{1,2},{2,0},{0,3},{1,3},{2,3}},
-        {{0,2,1},{0,1,3},{1,2,3},{2,0,3}}};
-    static const Topology wedge{
-        {{0,0,0},{1,0,0},{0,1,0},{0,0,1},{1,0,1},{0,1,1}},
-        {{0,1},{1,2},{2,0},{3,4},{4,5},{5,3},{0,3},{1,4},{2,5}},
-        {{0,2,1},{3,4,5},{0,1,4,3},{1,2,5,4},{2,0,3,5}}};
-    static const Topology hexa{
-        {{0,0,0},{1,0,0},{1,1,0},{0,1,0},{0,0,1},{1,0,1},{1,1,1},{0,1,1}},
-        {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}},
-        {{0,3,2,1},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}}};
-    return type==ElementType::Tetra4?tetra:type==ElementType::Wedge6?wedge:hexa;
-}
-// Double precision QEF, centered at the mean Hermite intersection.
-// On mapped elements the constrained problem is nonlinear. Projected descent
-// gives a feasible local solution, not a certified global minimum.
-Vec3 place(const ElementField& field, const std::array<Vec3,12>& p,
-           const std::array<Vec3,12>& n,int count,Vec3 q,
-           const ExtractionOptions& options) {
-    DVec center=DVec::Zero();
-    for(int i=0;i<count;++i) center+=p[i].cast<double>();
-    center/=count;
-    Eigen::Matrix<double,Eigen::Dynamic,3> a(count+3,3);
+
+// Same centered SVD objective and 27 box active sets as regular Boris-style DC.
+Vec3 solveQef(const std::vector<Vec3>& points, const std::vector<Vec3>& normals,
+              const Vec3& lo, const Vec3& hi, const ExtractionOptions& options) {
+    Vec3 center = Vec3::Zero();
+    for (const Vec3& p : points) center += p;
+    center /= static_cast<double>(points.size());
+    const auto count = static_cast<Eigen::Index>(points.size());
+    Eigen::MatrixXd a(count+3, 3);
     Eigen::VectorXd b(count+3);
-    for(int i=0;i<count;++i) {
-        a.row(i)=n[i].cast<double>().transpose();
-        b[i]=n[i].cast<double>().dot(p[i].cast<double>()-center);
+    for (Eigen::Index i=0; i<count; ++i) {
+        a.row(i) = normals[i].transpose();
+        b[i] = normals[i].dot(points[i]-center);
     }
-    a.bottomRows(3)=std::sqrt(options.regularizationEnabled?
-        double(options.regularization):0.)*Eigen::Matrix3d::Identity();
+    a.bottomRows(3) = std::sqrt(options.regularizationEnabled ?
+        options.regularization : 0.0) * Eigen::Matrix3d::Identity();
     b.tail(3).setZero();
-    const DVec target=center+a.jacobiSvd(Eigen::ComputeFullU|Eigen::ComputeFullV).solve(b);
-    if(!options.constrainToCell) return target.cast<float>();
-    // Fast path: invert the FE map for the unconstrained QEF minimum.
-    // Accept only an interior, converged inverse; never clamp a world-space AABB.
-    Vec3 inverse=q;
-    for(int iteration=0;iteration<20;++iteration) {
-        const Eigen::Matrix3d j=field.jacobian(inverse).cast<double>();
-        const auto lu=j.fullPivLu();
-        if(!lu.isInvertible()) break;
-        const DVec residual=target-field.position(inverse).cast<double>();
-        if(residual.norm()<=1e-6*j.norm() &&
-           (field.project(inverse)-inverse).squaredNorm()<=1e-14f)
-            return field.position(field.project(inverse));
-        const DVec delta=lu.solve(residual);
-        if(!delta.allFinite()) break;
-        inverse+=delta.cast<float>();
-        if(!inverse.allFinite() || inverse.norm()>1e4f) break;
-    }
-    const auto error=[&](const Vec3& at) {
-        return (a*(field.position(at).cast<double>()-center)-b).squaredNorm();
-    };
-    q=field.project(q);
-    double current=error(q);
-    for(int iteration=0;iteration<128;++iteration) {
-        const DVec residualPosition=field.position(q).cast<double>()-center;
-        const Eigen::Matrix3d j=field.jacobian(q).cast<double>();
-        const Eigen::MatrixXd aj=a*j;
-        const DVec g=aj.transpose()*(a*residualPosition-b);
-        double step=1./(std::max)(aj.squaredNorm(),1e-30);
-        bool accepted=false;
-        for(int search=0;search<24;++search) {
-            const Vec3 next=field.project((q.cast<double>()-step*g).cast<float>());
-            if((next-q).squaredNorm()<1e-14f) return field.position(q);
-            const double candidate=error(next);
-            if(candidate<current) {q=next;current=candidate;accepted=true;break;}
-            step*=0.5;
+    Vec3 best = center;
+    double bestError = (std::numeric_limits<double>::infinity)();
+    for (int state=0; state<(options.constrainToCell ? 27 : 1); ++state) {
+        int code = state;
+        std::vector<int> freeAxes;
+        Vec3 offset = Vec3::Zero();
+        for (int d=0; d<3; ++d) {
+            const int mode = code%3;
+            code /= 3;
+            if (mode==0) freeAxes.push_back(d);
+            else offset[d] = (mode==1 ? lo[d] : hi[d])-center[d];
         }
-        if(!accepted) break;
+        if (!freeAxes.empty()) {
+            Eigen::MatrixXd reduced(a.rows(), freeAxes.size());
+            for (std::size_t j=0; j<freeAxes.size(); ++j)
+                reduced.col(j) = a.col(freeAxes[j]);
+            const Eigen::VectorXd rhs = b-a*offset;
+            const Eigen::VectorXd solution = reduced.jacobiSvd(
+                Eigen::ComputeThinU | Eigen::ComputeThinV).solve(rhs);
+            for (std::size_t j=0; j<freeAxes.size(); ++j)
+                offset[freeAxes[j]] = solution[j];
+        }
+        const Vec3 candidate = center+offset;
+        if (!candidate.allFinite()) continue;
+        if (options.constrainToCell && ((candidate.array()<lo.array()-1e-12).any() ||
+                                       (candidate.array()>hi.array()+1e-12).any())) continue;
+        if (state==0 && (!options.constrainToCell ||
+            ((candidate.array()>=lo.array()).all() && (candidate.array()<=hi.array()).all())))
+            return candidate;
+        const double error = (a*offset-b).squaredNorm();
+        if (error<bestError) { bestError=error; best=candidate; }
     }
-    return field.position(q);
+    if (!std::isfinite(bestError)) throw std::runtime_error("QEF failed");
+    return options.constrainToCell ? best.cwiseMax(lo).cwiseMin(hi) : best;
 }
-struct Face {
-    std::vector<std::size_t> nodes;
-    std::array<std::size_t,2> cells{missing,missing};
-};
-struct Edge {
-    float t=0;
-    bool boundary=false;
-    std::vector<std::array<std::size_t,2>> links;
-};
 } // namespace
-Surface dualContour(const std::vector<Vec3>& points,
-    const std::vector<const Element*>& elements,const std::vector<float>& nodalVF,
-    const ExtractionOptions& options) {
+
+double signedValue(const FieldAccess& field, const Vec3& p,
+                   const ExtractionOptions& options) {
+    const double vf = finiteValue(field.getValueAt(p.x(),p.y(),p.z()));
+    return vf == options.outsideValue ? 2.0 : finiteValue(options.iso-vf);
+}
+
+Vec3 bisection(const FieldAccess& field, Vec3 a, Vec3 b, double fa, double fb,
+               const ExtractionOptions& options) {
+    if (fa==0) return a;
+    if (fb==0) return b;
+    if ((fa<0)==(fb<0)) throw std::invalid_argument("Edge must bracket zero");
+    for (int i=0; i<options.bisectionIterations; ++i) {
+        const Vec3 p = a+0.5*(b-a);
+        const double fp = signedValue(field,p,options);
+        if (fp==0) return p;
+        if ((fp<0)==(fa<0)) { a=p; fa=fp; }
+        else b=p;
+    }
+    return a+0.5*(b-a);
+}
+
+Vec3 fieldGradient(const SamplingGrid& grid, const FieldAccess& field,
+                   const Vec3& p, const ExtractionOptions& options) {
+    if (field.gradient) return field.gradient(p.x(),p.y(),p.z());
+    Vec3 g;
+    for (int d=0; d<3; ++d) {
+        const double h = options.gradientStep[d]>0 ?
+            options.gradientStep[d] : 0.001*grid.spacing[d];
+        Vec3 left=p, right=p;
+        left[d]-=h; right[d]+=h;
+        if (h<=0 || left[d]==p[d] || right[d]==p[d])
+            throw std::runtime_error("Gradient step is too small");
+        g[d]=(signedValue(field,right,options)-signedValue(field,left,options))/(2*h);
+    }
+    return g;
+}
+
+Surface dualContour(const SamplingGrid& grid, const FieldAccess& field,
+                    const ExtractionOptions& options) {
+    validate(grid,field,options);
+    const std::array<int,3> cells{
+        grid.nodes[0]-1, grid.nodes[1]-1, grid.nodes[2]-1};
+    // X-fastest, matching the caller's existing sampling grid.
+    const auto index = [](int x,int y,int z,const std::array<int,3>& n) {
+        return static_cast<std::size_t>(x)+static_cast<std::size_t>(n[0])*
+            (static_cast<std::size_t>(y)+static_cast<std::size_t>(n[1])*z);
+    };
+    const auto position = [&](int x,int y,int z)->Vec3 {
+        return grid.origin+grid.spacing.cwiseProduct(Vec3(x,y,z));
+    };
+    const auto value = [&](const std::array<int,3>& at) {
+        return finiteValue(field.nodeValue(at[0],at[1],at[2]));
+    };
+    struct Hermite { Vec3 point, normal; };
+    std::array<std::unordered_map<std::size_t,Hermite>,3> cache;
+    std::vector<std::size_t> vertices(gridSize(cells),missing);
+    std::vector<Vec3> points,normals;
+    points.reserve(12); normals.reserve(12);
     Surface result;
-    std::vector<std::size_t> vertex(elements.size(),missing);
-    std::unordered_map<Key,Face,Hash> faces;
-    std::unordered_map<Key,Edge,Hash> edges;
-    std::vector<Key> edgeOrder; // Stable output independent of hash iteration order.
-    for(std::size_t cell=0;cell<elements.size();++cell) {
-        const Element* element=elements[cell];
-        const auto& topo=topology(element->type);
-        ElementField field(element,points,nodalVF);
-        for(const auto& local:topo.faces) {
-            Key key{missing,missing,missing,missing};
-            for(std::size_t a=0;a<local.size();++a) key[a]=element->nodes[local[a]];
-            std::sort(key.begin(),key.end());
-            auto& face=faces[key];
-            if(face.cells[0]==missing) {
-                face.cells[0]=cell;
-                for(int a:local) face.nodes.push_back(element->nodes[a]);
-            } else {
-                if(face.cells[1]!=missing) throw std::runtime_error("Nonmanifold FE face");
-                face.cells[1]=cell;
+
+    // One QEF vertex per active sampling-grid cell.
+    for (int z=0; z<cells[2]; ++z)
+    for (int y=0; y<cells[1]; ++y)
+    for (int x=0; x<cells[0]; ++x) {
+        points.clear(); normals.clear();
+        for (int axis=0; axis<3; ++axis)
+        for (int u=0; u<2; ++u)
+        for (int v=0; v<2; ++v) {
+            std::array<int,3> start{x,y,z};
+            start[(axis+1)%3]+=u; start[(axis+2)%3]+=v;
+            auto end=start; ++end[axis];
+            const double fa=value(start), fb=value(end);
+            if ((fa<0)==(fb<0)) continue;
+            const auto key=index(start[0],start[1],start[2],grid.nodes);
+            auto found=cache[axis].find(key);
+            if (found==cache[axis].end()) {
+                const Vec3 p=bisection(field,
+                    position(start[0],start[1],start[2]),
+                    position(end[0],end[1],end[2]),fa,fb,options);
+                const Vec3 g=fieldGradient(grid,field,p,options);
+                const double length=g.stableNorm();
+                if (!g.allFinite() || !std::isfinite(length) || length<=1e-14)
+                    throw std::runtime_error("Undefined Hermite normal");
+                found=cache[axis].emplace(key,Hermite{p,g/length}).first;
             }
+            points.push_back(found->second.point);
+            normals.push_back(found->second.normal);
         }
-        std::array<Vec3,12> samples,normals;
-        Vec3 meanQ=Vec3::Zero();
-        int count=0;
-        for(const auto& local:topo.edges) {
-            int i=local[0],j=local[1];
-            if(element->nodes[i]>element->nodes[j]) std::swap(i,j);
-            const auto key=edgeKey(element->nodes[i],element->nodes[j]);
-            const float f0=options.iso-nodalVF[key[0]], f1=options.iso-nodalVF[key[1]];
-            if((f0<0)==(f1<0)) continue;
-            auto inserted=edges.try_emplace(key);
-            Edge& edge=inserted.first->second;
-            const Vec3 q0=topo.corners[i],q1=topo.corners[j];
-            if(inserted.second) {
-                edgeOrder.push_back(key);
-                if(f0==0) edge.t=0;
-                else if(f1==0) edge.t=1;
-                else if(!options.bisection) edge.t=f0/(f0-f1);
-                else {
-                    float left=0,right=1;
-                    for(int iteration=0;iteration<24;++iteration) {
-                        edge.t=(left+right)*0.5f;
-                        const float residual=options.iso-field.value(q0+edge.t*(q1-q0));
-                        if(std::abs(residual)<=1e-7f) break;
-                        if((residual<0)==(f0<0)) left=edge.t; else right=edge.t;
-                    }
-                }
-            }
-            const Vec3 q=q0+edge.t*(q1-q0);
-            // Reuse the intersection only: gradients may jump across FE faces.
-            const Vec3 gradient=-field.gradient(q);
-            const float length=gradient.stableNorm();
-            if(!std::isfinite(length) || length<=0)
-                throw std::runtime_error("Undefined Hermite normal");
-            samples[count]=field.position(q); normals[count]=gradient/length;
-            meanQ+=q; ++count;
-        }
-        if(!count) continue;
-        const Vec3 p=place(field,samples,normals,count,meanQ/float(count),options);
-        vertex[cell]=result.vertices.size();
+        if (points.empty()) continue;
+        const Vec3 lo=position(x,y,z);
+        const Vec3 p=solveQef(points,normals,lo,lo+grid.spacing,options);
+        vertices[index(x,y,z,cells)]=result.vertices.size();
         result.vertices.push_back({p.x(),p.y(),p.z()});
     }
-    // Shared faces determine the cyclic order around each intersected edge.
-    for(const auto& item:faces) {
-        const auto& face=item.second;
-        for(std::size_t i=0;i<face.nodes.size();++i) {
-            auto found=edges.find(edgeKey(face.nodes[i],face.nodes[(i+1)%face.nodes.size()]));
-            if(found==edges.end()) continue;
-            if(face.cells[1]==missing) found->second.boundary=true;
-            else found->second.links.push_back(face.cells);
-        }
-    }
-    for(const auto& key:edgeOrder) {
-        const auto& edge=edges.at(key);
-        if(edge.boundary) continue; // No invented exterior elements or caps.
-        const auto& links=edge.links;
-        if(links.size()<3) throw std::runtime_error("Invalid interior FE edge ring");
-        std::size_t first=missing;
-        for(const auto& link:links) first=(std::min)(first,(std::min)(link[0],link[1]));
-        std::size_t previous=missing,current=first;
-        std::vector<std::size_t> polygon;
-        Vec3 area=Vec3::Zero(),origin=points[key[0]];
-        std::vector<Vec3> centers;
-        for(std::size_t step=0;step<links.size();++step) {
-            if(vertex[current]==missing) throw std::runtime_error("Missing active FE vertex");
-            polygon.push_back(vertex[current]);
-            const Element* e=elements[current];
-            Vec3 center=Vec3::Zero();
-            for(int a=0;a<e->nodeCount();++a) center+=points[e->nodes[a]]-origin;
-            centers.push_back(center/float(e->nodeCount()));
-            std::size_t next=missing; int degree=0;
-            for(const auto& link:links) {
-                if(link[0]!=current && link[1]!=current) continue;
-                ++degree;
-                const auto other=link[0]==current?link[1]:link[0];
-                if(other!=previous) next=(std::min)(next,other);
+
+    // Four cell vertices surround an interior crossing edge. Split into triangles.
+    for (int axis=0; axis<3; ++axis) {
+        const int u=(axis+1)%3, v=(axis+2)%3;
+        for (int k=0; k<cells[axis]; ++k)
+        for (int i=1; i<cells[u]; ++i)
+        for (int j=1; j<cells[v]; ++j) {
+            std::array<int,3> start{};
+            start[axis]=k; start[u]=i; start[v]=j;
+            auto end=start; ++end[axis];
+            const double fa=value(start), fb=value(end);
+            if ((fa<0)==(fb<0)) continue;
+            std::array<std::size_t,4> q;
+            constexpr int du[4]={-1,0,0,-1}, dv[4]={-1,-1,0,0};
+            for (int c=0; c<4; ++c) {
+                auto cell=start; cell[u]+=du[c]; cell[v]+=dv[c];
+                q[c]=vertices[index(cell[0],cell[1],cell[2],cells)];
+                if (q[c]==missing) throw std::runtime_error("Missing active cell");
             }
-            if(degree!=2 || next==missing) throw std::runtime_error("Nonmanifold FE edge ring");
-            previous=current; current=next;
-            if(current==first && step+1!=links.size())
-                throw std::runtime_error("Disconnected FE edge ring");
+            if (fa>=0) std::reverse(q.begin(),q.end());
+            result.triangles.push_back({q[0],q[1],q[2]});
+            result.triangles.push_back({q[0],q[2],q[3]});
         }
-        if(current!=first) throw std::runtime_error("Open interior FE edge ring");
-        for(std::size_t i=0;i<centers.size();++i)
-            area+=centers[i].cross(centers[(i+1)%centers.size()]);
-        Vec3 outward=points[key[1]]-points[key[0]];
-        if(nodalVF[key[0]]<=options.iso) outward=-outward;
-        if(area.dot(outward)<0) std::reverse(polygon.begin()+1,polygon.end());
-        if(polygon.size()==3) result.triangles.push_back({polygon[0],polygon[1],polygon[2]});
-        else if(polygon.size()==4) result.quads.push_back({polygon[0],polygon[1],polygon[2],polygon[3]});
-        else result.polygons.push_back(std::move(polygon));
     }
     return result;
 }
 } // namespace postopdc
-
